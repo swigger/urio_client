@@ -5,3 +5,5 @@
 /config.yaml
 /task.txt
 *.exe
+
+/ipsel.json

@@ -9,15 +9,19 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/swigger/urio-client/internal/config"
+	"github.com/swigger/urio-client/internal/ipsel"
 	"github.com/swigger/urio-client/internal/platform"
 	"github.com/urnetwork/connect"
 	"github.com/urnetwork/connect/protocol"
 )
 
 type Client struct {
+	stopGradingProxy   func()
+	selector           *ipsel.Selector
 	Stack              *connect.Tun
 	multi              *connect.RemoteUserNatMultiClient
 	generator          *connect.ApiMultiClientGenerator
@@ -32,15 +36,57 @@ type Client struct {
 }
 
 func New(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), native *Native) (*Client, error) {
+	proxyURL, stopProxy, err := startGradingProxy(ctx, c.IPSelection.ConfigFile, dial)
+	if err != nil {
+		return nil, err
+	}
+	selector, err := ipsel.OpenWithProxy(c.IPSelection.Library, c.IPSelection.ConfigFile, proxyURL)
+	if err != nil {
+		stopProxy()
+		return nil, fmt.Errorf("IP selection: %w", err)
+	}
+	var active atomic.Pointer[Client]
+	client, err := newClient(ctx, c, token, locationID, dial, native, func(base connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery {
+		return &rankedDiscovery{base: base, choose: selector.SelectBest, isActive: func() bool { c := active.Load(); return c != nil && c.hasExit() },
+			maxCandidates: c.IPSelection.MaxCandidates, timeout: time.Duration(c.IPSelection.TimeoutSeconds) * time.Second,
+			probe: func(ctx context.Context, token string, p *connect.FindProvidersProvider) (string, error) {
+				return probeProvider(ctx, c, token, locationID, dial, p)
+			},
+		}
+	}, false)
+	if err != nil {
+		selector.Close()
+		stopProxy()
+		return nil, err
+	}
+	client.selector = selector
+	client.stopGradingProxy = stopProxy
+	active.Store(client)
+	// Wait before accepting proxy traffic: dialing/DNS have shorter budgets.
+	readyCtx, stopReady := context.WithTimeout(ctx, time.Duration(c.IPSelection.TimeoutSeconds+180)*time.Second)
+	defer stopReady()
+	if err := client.waitReady(readyCtx); err != nil {
+		client.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
+// The wrapper also allows probes to be pinned to one already-filtered provider
+// without recursively invoking ranked discovery.
+func newClient(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), native *Native, wrap func(connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery, probing bool) (*Client, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	log := connectLogger{secrets: []string{token, c.Account.Password, c.Jump.PSK}}
+	log := connectLogger{probe: probing, secrets: []string{token, c.Account.Password, c.Jump.PSK}}
 	strategySettings := connect.DefaultClientStrategySettings()
 	strategySettings.Log = log
+	// Discovery includes sequential tunnel probes and grading, not just HTTP.
+	strategySettings.RequestTimeout = time.Duration(c.IPSelection.TimeoutSeconds+60) * time.Second
 	strategySettings.EnableResilient = false
 	strategySettings.ConnectSettings.DialContextSettings = &connect.DialContextSettings{DialContext: dial, PacketConnFactory: func(context.Context) (net.PacketConn, error) { return nil, fmt.Errorf("UDP underlay disabled; use H1") }}
 	strategy := connect.NewClientStrategy(ctx, strategySettings)
 	settings := connect.DefaultTunSettings()
 	settings.Log = log
+	settings.DisableIpv6 = probing
 	stack, err := connect.CreateTun(ctx, settings)
 	if err != nil {
 		strategy.Close()
@@ -61,9 +107,9 @@ func New(ctx context.Context, c config.Config, token, locationID string, dial fu
 	gs := connect.DefaultApiMultiClientGeneratorSettings()
 	gs.PlatformTransportMode = connect.TransportModeH1
 	discoveryTransport := &http.Transport{Proxy: nil, DialContext: dial, TLSHandshakeTimeout: 15 * time.Second}
-	gs.ProviderDiscovery = &randomDiscovery{base: &strictDiscovery{api: &platform.API{URL: c.APIURL, HTTP: &http.Client{Transport: discoveryTransport, Timeout: 30 * time.Second}}, locationID: locationID}}
+	gs.ProviderDiscovery = wrap(&strictDiscovery{api: &platform.API{URL: c.APIURL, HTTP: &http.Client{Transport: discoveryTransport, Timeout: 30 * time.Second}}, locationID: locationID})
 	g := connect.NewApiMultiClientGenerator(ctx, []*connect.ProviderSpec{spec}, strategy, nil, c.APIURL, token, c.ConnectURL, "urio-client", runtime.GOOS, "0.1.0", nil, func() *connect.ClientSettings { s := connect.DefaultClientSettings(); s.Log = log; return s }, gs)
-	ms := singleExitSettings()
+	ms := gradedExitSettings(time.Duration(c.IPSelection.TimeoutSeconds) * time.Second)
 	ms.Log = log
 	no := false
 	ms.OverrideAllowDirect = &no
@@ -76,7 +122,7 @@ func New(ctx context.Context, c config.Config, token, locationID string, dial fu
 	for _, a := range stack.LocalAddresses() {
 		local[a] = true
 	}
-	packets := &packetLog{}
+	packets := &packetLog{silent: probing}
 	receive := func(_ connect.TransferPath, _ protocol.ProvideMode, _ *connect.IpPath, p []byte) {
 		var dst netip.Addr
 		if len(p) >= 20 && p[0]>>4 == 4 {
@@ -96,8 +142,15 @@ func New(ctx context.Context, c config.Config, token, locationID string, dial fu
 	}
 	multi := connect.NewRemoteUserNatMultiClient(ctx, g, receive, protocol.ProvideMode_Public, ms)
 	client := &Client{Stack: stack, multi: multi, generator: g, strategy: strategy, cancel: cancel, native: native, discoveryTransport: discoveryTransport}
-	exits := &exitLog{}
-	client.stopMonitor = multi.Monitor().AddMonitorEventCallback(exits.update)
+	if !probing {
+		exits := &exitLog{}
+		client.stopMonitor = multi.Monitor().AddMonitorEventCallback(func(w *connect.WindowExpandEvent, events map[connect.Id]*connect.ProviderEvent, reset bool) {
+			exits.update(w, events, reset)
+			if d, ok := gs.ProviderDiscovery.(*rankedDiscovery); ok {
+				d.observe(w, events, reset)
+			}
+		})
+	}
 	if native != nil && c.TUN.DNSEnabled {
 		client.dns, err = newTunnelDNS(ctx, stack, c.TUN, native.WritePacket)
 		if err != nil {
@@ -176,10 +229,19 @@ func (c *Client) Close() {
 		c.strategy.Close()
 		c.discoveryTransport.CloseIdleConnections()
 		c.wg.Wait()
+		if c.selector != nil {
+			c.selector.Close()
+		}
+		if c.stopGradingProxy != nil {
+			c.stopGradingProxy()
+		}
 	})
 }
 
 func (l *packetLog) rejected(p []byte, ctx context.Context) {
+	if l.silent {
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -305,4 +367,28 @@ func ResolveCity(ctx context.Context, a *platform.API, e config.Exit) (string, e
 		return "", fmt.Errorf("city is ambiguous; set exit.country or select exit.location_id with cities")
 	}
 	return matches[0].ID, nil
+}
+
+func (c *Client) hasExit() bool {
+	for _, event := range c.multi.Monitor().ProviderEvents() {
+		if event.State == connect.ProviderStateAdded {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) waitReady(ctx context.Context) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if c.hasExit() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for graded exit: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

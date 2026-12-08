@@ -6,16 +6,27 @@ listen: 127.0.0.1:1080
 log_level: info # debug, info, warn, error; logs go to stderr.
 exit:
   # All proxy / TUN traffic stays on one healthy provider for this run.
-  # On startup or failover, randomly draw a new candidate from the eligible pool.
+  # On startup or failover, collect public IPv4s, then select one from the batch.
+  # ip-api prefilters in batches; stop further risk checks at category 1/2.
   # Reconnect the current provider first; select another only after failure.
   # Run: urio cities --query Singapore --select
   # location_id: "UUID from the city selector"
   # Or use an exact city name plus a country name / ISO code:
   # city: Singapore
   # country: SG
+ip_selection:
+  # Default library: libipsel.dylib / libipsel.so / ipsel.dll beside urio.
+  # library: /absolute/path/to/libipsel.dylib
+  # JSON passed to ipsel_create; keep API keys out of version control.
+  # config_file: ipsel.json
+  # Maximum probe attempts; deduplicated IPs are submitted together.
+  max_candidates: 16
+  # Half for collection, remaining budget for grading (synchronous ABI).
+  timeout_seconds: 120
+  probe_timeout_seconds: 15
 tun:
   enabled: false
-  name: urio # On macOS, use utun or utunN.
+  # name: utun # Default: macOS utun (auto number); Windows/Linux urio.
   address: 172.31.255.1/30
   mtu: 1280
   auto_route: false

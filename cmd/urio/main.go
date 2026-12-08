@@ -176,7 +176,7 @@ func run(args []string) error {
 			return err
 		}
 		defer native.Close()
-		slog.Info("[TUN] ready", "name", c.TUN.Name, "address", c.TUN.Address, "auto_route", c.TUN.AutoRoute)
+		slog.Info("[TUN] ready", "name", native.Name, "address", c.TUN.Address, "auto_route", c.TUN.AutoRoute)
 	}
 	client, err := tunnel.New(ctx, c, token, locationID, dial, native)
 	if err != nil {
@@ -188,7 +188,7 @@ func run(args []string) error {
 		defer native.Close()
 	}
 	slog.Info("HTTP / SOCKS5 proxy listening", "address", ln.Addr())
-	slog.Info("Exit policy: select randomly on startup/failure; keep one healthy provider; reconnect it first")
+	slog.Info("Exit policy: prefer IP category 1/2 on startup/failure; keep one healthy provider; reconnect it first")
 	if locationID != "" {
 		slog.Info("Exit location", "location_id", locationID)
 	}

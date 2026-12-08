@@ -6,6 +6,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -15,7 +17,8 @@ jobs:
         shell: bash
         run: sh scripts/bootstrap.sh
       - run: go test ./...
-      - run: go test -race ./internal/auth ./internal/jump ./internal/proxy
+      - run: go vet ./...
+      - run: go test -race ./internal/auth ./internal/config ./internal/ipsel ./internal/jump ./internal/proxy ./internal/tunnel
       - run: go build -trimpath -o bin/ ./cmd/urio
       - uses: actions/upload-artifact@v4
         with:

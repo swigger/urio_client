@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"testing"
+	"time"
 
 	"github.com/urnetwork/connect"
 )
@@ -22,12 +23,24 @@ func TestDefaultExitPolicyKeepsOneProviderUntilFailure(t *testing.T) {
 		t.Fatal("spare exits or scheduled rotation could change a healthy exit")
 	}
 	if s.EvaluationPoolMultiple != 1 || s.WindowExpandBlockCount != 1 {
-		t.Fatal("random candidates must be evaluated one at a time, without a fastest-wins race")
+		t.Fatal("graded candidates must be evaluated one at a time, without a fastest-wins race")
 	}
 	if s.NormalWindowSelectors.Ip != connect.ProviderIpCapabilityIpv4 || s.NormalWindowSelectors.Protocol != connect.ProviderProtocolCapabilityDualproto {
 		t.Fatal("capability upgrades must not replace a healthy exit; prefer TCP/UDP-capable providers initially")
 	}
 	if s.StatsWindowMaxUnhealthyDuration <= 0 || s.SendStallTimeout <= 0 {
 		t.Fatal("failure detection must remain enabled")
+	}
+}
+
+func TestGradedDiscoveryFitsSDKDeadlines(t *testing.T) {
+	scan := 120 * time.Second
+	s := gradedExitSettings(scan)
+	if s.WindowGeneratorTimeout <= scan+time.Minute || s.WindowExpandTimeout < s.WindowGeneratorTimeout || s.WindowOutcomeDeadline <= s.WindowExpandTimeout || s.WindowOutcomeRebuildDeadline < s.WindowOutcomeDeadline {
+		t.Fatal("SDK can abandon a graded scan")
+	}
+	baseline := singleExitSettings()
+	if s.WindowResizeTimeout != baseline.WindowResizeTimeout || s.SendStallTimeout != baseline.SendStallTimeout {
+		t.Fatal("selection budget changed health-check timing")
 	}
 }

@@ -20,6 +20,7 @@ import (
 func equal(a, b string) bool { return strings.EqualFold(a, b) }
 
 type Native struct {
+	Name   string
 	dev    tun.Tun
 	Errors chan error
 	mu     sync.Mutex
@@ -35,7 +36,7 @@ func OpenNative(c config.TUN) (*Native, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create TUN (administrator/root privileges required): %w", err)
 	}
-	return &Native{dev: dev, Errors: make(chan error, 1)}, nil
+	return &Native{Name: opts.Name, dev: dev, Errors: make(chan error, 1)}, nil
 }
 func (n *Native) ReadPacket(b []byte) (int, error) {
 	if runtime.GOOS == "darwin" {
@@ -52,6 +53,10 @@ func (n *Native) ReadPacket(b []byte) (int, error) {
 	return n.dev.Read(b)
 }
 func (n *Native) WritePacket(p []byte) {
+	if len(p) == 0 {
+		n.Report(fmt.Errorf("empty TUN packet"))
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if runtime.GOOS == "darwin" {

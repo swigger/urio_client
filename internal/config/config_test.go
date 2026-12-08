@@ -79,3 +79,35 @@ func TestPSKFileRelativeToConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIPSelectionPathsAndBudgets(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte("account:\n  email: test\nip_selection:\n  library: libipsel.dylib\n  config_file: keys.json\n"), 0600)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.IPSelection.Library != filepath.Join(dir, "libipsel.dylib") || c.IPSelection.ConfigFile != filepath.Join(dir, "keys.json") {
+		t.Fatal("relative selection paths not resolved")
+	}
+	if err := c.Validate("run"); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 257} {
+		c.IPSelection.MaxCandidates = n
+		if c.Validate("run") == nil {
+			t.Fatal("invalid candidate budget")
+		}
+	}
+	c.IPSelection.MaxCandidates = 16
+	c.IPSelection.TimeoutSeconds = 0
+	if c.Validate("run") == nil {
+		t.Fatal("zero timeout accepted")
+	}
+	c.IPSelection.TimeoutSeconds = 1
+	c.IPSelection.ProbeTimeoutSeconds = 2
+	if c.Validate("run") == nil {
+		t.Fatal("probe longer than scan")
+	}
+}

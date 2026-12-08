@@ -6,7 +6,7 @@
 
 ## 构建
 
-需要 Git 和 Go。`go.mod` 固定 Go 1.27.4，支持 Go 自动下载工具链。
+需要 Git、Go 和 C 编译器（macOS 安装 Xcode Command Line Tools，Windows 使用 MinGW-w64，Linux 使用 GCC/Clang）。`go.mod` 固定 Go 1.27.4，支持 Go 自动下载工具链。
 上游 connect 使用自有 gVisor、QUIC 和 SCTP 分支，bootstrap 脚本固定这些源码版本，不会覆盖已有的不同版本。
 
 Windows PowerShell：
@@ -14,7 +14,7 @@ Windows PowerShell：
 ```powershell
 ./scripts/bootstrap.ps1
 go test ./...
-./scripts/build.ps1
+./scripts/build.ps1 -IPSelDist C:/path/to/ip-sel/dist/x86_64-pc-windows-gnu
 Copy-Item config.example.yaml config.yaml
 ./bin/urio.exe --config config.yaml
 ```
@@ -24,10 +24,12 @@ Linux / macOS：
 ```sh
 sh scripts/bootstrap.sh
 go test ./...
-go build -trimpath -o bin/urio ./cmd/urio
+sh scripts/build.sh /path/to/ip-sel/dist/aarch64-apple-darwin
 cp config.example.yaml config.yaml
 ./bin/urio --config config.yaml
 ```
+
+构建脚本启用 `CGO_ENABLED=1`，并把匹配架构的动态库放到 `bin/`。macOS Intel 使用 `x86_64-apple-darwin`，Linux 使用对应 Linux 产物目录。库须支持 `http_proxy` JSON 配置（本次已补到 ip-sel）；Go 通过 `dlopen` / `LoadLibraryExW` 调用冻结的 C ABI，不链接 Rust 源码。只有 `go build` 时也可编译，但运行代理前必须部署动态库；无 CGO 构建会明确报错，不能执行评级。`cities` 等不需要评级的命令仍可使用。
 
 Windows 构建脚本会将旧 EXE 改名为带时间戳的 `.obsolete-*` 文件再放入新版，保留正在运行的实例。相关进程退出后可删除这些旧文件。
 
@@ -69,8 +71,36 @@ exit:
 启动时验证在线城市；发现节点时要求严格匹配，节点不可用时不会自动换到其他地区。省略整个 `exit` 则由 URnetwork 自动选择出口。
 
 默认采用固定出口策略：一次运行期间，HTTP、SOCKS5（TCP/UDP）和 TUN 共用一个出口节点；只要节点健康就持续使用，不按时间轮换，也不在多个节点之间分流。短暂传输中断时优先重连原节点，节点离线、持续不健康或确认无法传输时才选择下一个，仍遵守配置的城市限制。
-首次启动和故障后需要新出口时，从平台返回的可用候选中均匀随机抽取一个，再单独测试其连通性；失败后重新抽取。每轮请求最多 256 个候选，保留城市、故障排除和协议能力要求，优先使用支持 TCP/UDP 的候选。
-随机数来自操作系统，不使用固定种子或按启动时间设种子，使不同机器、进程和启动次数各自独立抽取。随机选择不会触发健康节点轮换，也不保证不同实例一定得到不同公网 IP。
+首次启动和故障后需要新出口时，请求最多 256 个候选，保留严格城市、故障排除和 TCP/UDP 能力偏好。候选按平台 tier/城市交错检查，避免同一组高速机房耗尽整个检查预算。平台 tier 只影响检查顺序，**IP 等级由 ip-sel 判定**。
+
+发现接口没有公网 IP，因此先用只连接指定候选的临时用户态隧道，经 HTTPS 收集一批真实出口 IPv4。去重后一次传给 `ipsel_select_best()`，库先用 ip-api 批量预筛（每批最多 100 个），再对候选逐个完成风险检查。遇到首个 **1 级（家宽）或 2 级（移动）**立即返回一个结果，停止剩余候选的风险检查及后续 ip-api 批次；不会为了寻找 1 级而放弃已经找到的 2 级。已发送的本批 ip-api 请求不会撤销。命中新鲜的 1/2 级缓存时直接选用，无需网络查询。
+
+没有 1/2 级时，从收集的 IP 中按 3 → 4 → 5 选择，等级相同保留原候选顺序；6 级和探测失败不参与。重复 IP 映射到最先探测成功的节点。库优先处理无缓存 IP，再刷新过期缓存，各组保留输入顺序；长期缓存和 API 额度由 ipsel 管理。当前 IP 会完成已配置的风险服务检查，避免因过早接受一家服务的干净结果而漏掉另一家的风险信号。
+
+默认最多探测 16 个候选，不等待凑满 100 个。选择预算为 120 秒，前半预算用于收集 IP（每个隧道探测最多 15 秒），其余时间留给评级；收集超时后仍提交已取得的 IP。同步 C 调用不能强制中断，实际总耗时可能超过预算，取消/退出需等待该次调用结束（每路 API 受库的 `timeout_ms` 限制）。程序等首个出口可用后才开始处理代理请求；故障重选期间已有请求可能需要重试。已有健康出口时跳过 SDK 的预取评级，按节点 ID 的原出口重连也不重新评级。
+
+### IP 评级配置
+
+```yaml
+ip_selection:
+  # 省略时加载可执行文件同目录的 libipsel.dylib / libipsel.so / ipsel.dll
+  # library: bin/libipsel.dylib
+  config_file: ipsel.json
+  max_candidates: 16
+  timeout_seconds: 120
+  probe_timeout_seconds: 15
+```
+
+将 `ipsel.example.json` 复制为 `ipsel.json`，填写 ipapi.is / proxycheck.io Key；macOS/Linux 执行 `chmod 600 ipsel.json`。该文件已被 Git 忽略。至少一家风险服务完成检查才能得到 1/2 级；未提供 Key 不会把“尚未核实”误报成高质量。路径相对于 YAML 所在目录解析，JSON 内的 `cache_dir` 如需覆盖则使用绝对路径。
+
+```sh
+python3 bin/ipsel-update_openasn.py --ca-bundle /etc/ssl/cert.pem
+```
+
+首次使用需准备 OpenASN 离线库；默认缓存目录 `~/.cache/net.swigger.ipsel`。详细等级、配额和缓存规则见打包的 `bin/ipsel-README.md`。
+
+urio 给库注入仅监听回环地址的 HTTP 代理，评级请求沿用 ur.io 控制通道的物理上联/加密跳板，避免 TUN 自动路由形成循环。该代理只允许配置的三家评级服务目标，不对外提供通用代理；TLS 仍由库校验。原始服务 URL 不变，因此不会因回环端口改变而重置缓存或 API 额度。`http_proxy` 由 urio 管理，覆盖 JSON 中同名字段。动态库必须同时支持 `http_proxy` 和新增的 `ipsel_select_best`；旧库会在启动时提示升级，不能退回逐 IP 查询。
+
 固定的是出口节点；节点运营方改变其公网 IP、IPv4/IPv6 地址差异或程序重启都可能使观察到的 IP 改变。故障切换时，已有 TCP 连接可能需要应用重新连接。
 优先选择支持 TCP/UDP 的节点；如果当前节点不支持 IPv6，不会仅为升级 IPv6 能力而更换健康出口。
 
@@ -108,7 +138,7 @@ HTTP 转发移除逐跳代理头；CONNECT 和 SOCKS5 域名在 ur.io 用户态�
 ```yaml
 tun:
   enabled: true
-  name: urio            # macOS 改为 utun（自动选空闲编号）或 utunN
+  # name: utun          # 省略：macOS 自动使用空闲 utunN，Windows/Linux 使用 urio
   address: 172.31.255.1/30
   mtu: 1280
   auto_route: false
@@ -120,7 +150,7 @@ tun:
 ```yaml
 tun:
   enabled: true
-  name: urio
+  # name: utun
   auto_route: true
   interface: eth0       # Windows 如 Ethernet，macOS 如 en0
 ```
@@ -180,8 +210,11 @@ go vet ./...
 go test -race ./internal/auth ./internal/jump ./internal/proxy
 ```
 
-race 检查需要启用 CGO 和本机 C 编译器。CI 在 Windows、Linux、macOS 上运行测试与构建。
+构建和 race 检查需要启用 CGO 和本机 C 编译器。CI 在 Windows、Linux、macOS 上运行测试与构建。
 可选的真实系统验证：`URIO_TEST_KEYRING=1 go test ./internal/auth -run TestOSCredentialStore`。
+真实动态库 ABI 验证：`URIO_TEST_IPSEL_LIBRARY="$PWD/bin/libipsel.dylib" go test ./internal/ipsel -v`。
+实网评级及固定出口验证：`URIO_TEST_LIVE_RANKED=1 go test ./internal/tunnel -run '^TestLiveRankedExitSelection$' -v -count=1`，使用配置和系统凭据，会消耗少量隧道流量与评级额度。
+macOS 已在 Apple Silicon 实机验证代理、Keychain 和 C 动态库；原生 TUN 仍需管理员环境验证。utun 的 IPv4/IPv6 帧封装有回归测试。
 Linux 原生 TUN 测试必须在隔离网络命名空间内运行，命令见 `internal/tunnel/native_linux_test.go`。
 
 上游参考：[urnetwork/connect](https://github.com/urnetwork/connect)、[urnetwork/sdk](https://github.com/urnetwork/sdk)、[mihomo](https://github.com/MetaCubeX/mihomo)。相关源码与依赖保留各自许可证。

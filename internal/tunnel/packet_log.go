@@ -25,9 +25,10 @@ type flowLog struct {
 	dns               [2]dnsStream
 }
 type packetLog struct {
-	mu    sync.Mutex
-	flows map[flowKey]*flowLog
-	drops map[string]dropLog
+	silent bool
+	mu     sync.Mutex
+	flows  map[flowKey]*flowLog
+	drops  map[string]dropLog
 }
 type dropLog struct {
 	last  time.Time
@@ -43,6 +44,9 @@ func pathKey(p *connect.IpPath, incoming bool) flowKey {
 	return flowKey{p.Protocol.String(), src, dst}
 }
 func (l *packetLog) packet(packet []byte, incoming, native bool) {
+	if l.silent {
+		return
+	}
 	if !slog.Default().Enabled(context.Background(), slog.LevelWarn) {
 		return
 	}

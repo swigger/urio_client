@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/swigger/urio-client/internal/logging"
@@ -17,15 +18,16 @@ import (
 )
 
 type Config struct {
-	Account    Account    `yaml:"account"`
-	APIURL     string     `yaml:"api_url"`
-	ConnectURL string     `yaml:"connect_url"`
-	Listen     string     `yaml:"listen"`
-	LogLevel   string     `yaml:"log_level"`
-	Exit       Exit       `yaml:"exit"`
-	TUN        TUN        `yaml:"tun"`
-	Jump       Jump       `yaml:"jump"`
-	JumpServer JumpServer `yaml:"jump_server"`
+	IPSelection IPSelection `yaml:"ip_selection"`
+	Account     Account     `yaml:"account"`
+	APIURL      string      `yaml:"api_url"`
+	ConnectURL  string      `yaml:"connect_url"`
+	Listen      string      `yaml:"listen"`
+	LogLevel    string      `yaml:"log_level"`
+	Exit        Exit        `yaml:"exit"`
+	TUN         TUN         `yaml:"tun"`
+	Jump        Jump        `yaml:"jump"`
+	JumpServer  JumpServer  `yaml:"jump_server"`
 }
 type Account struct {
 	Email    string `yaml:"email"`
@@ -36,6 +38,14 @@ type Exit struct {
 	Country    string `yaml:"country,omitempty"`
 	LocationID string `yaml:"location_id,omitempty"`
 }
+type IPSelection struct {
+	Library             string `yaml:"library"`
+	ConfigFile          string `yaml:"config_file"`
+	MaxCandidates       int    `yaml:"max_candidates"`
+	TimeoutSeconds      int    `yaml:"timeout_seconds"`
+	ProbeTimeoutSeconds int    `yaml:"probe_timeout_seconds"`
+}
+
 type TUN struct {
 	Enabled     bool   `yaml:"enabled"`
 	Name        string `yaml:"name"`
@@ -65,7 +75,7 @@ func Defaults() Config {
 	if runtime.GOOS == "darwin" {
 		name = "utun"
 	}
-	return Config{APIURL: "https://api.bringyour.com", ConnectURL: "wss://connect.bringyour.com", Listen: "127.0.0.1:1080", LogLevel: "info", TUN: TUN{Name: name, Address: "172.31.255.1/30", MTU: 1280, DNSEnabled: true, DNSUpstream: "https://1.1.1.1/dns-query"}, JumpServer: JumpServer{Listen: "0.0.0.0:7443", MaxConnections: 256}}
+	return Config{IPSelection: IPSelection{MaxCandidates: 16, TimeoutSeconds: 120, ProbeTimeoutSeconds: 15}, APIURL: "https://api.bringyour.com", ConnectURL: "wss://connect.bringyour.com", Listen: "127.0.0.1:1080", LogLevel: "info", TUN: TUN{Name: name, Address: "172.31.255.1/30", MTU: 1280, DNSEnabled: true, DNSUpstream: "https://1.1.1.1/dns-query"}, JumpServer: JumpServer{Listen: "0.0.0.0:7443", MaxConnections: 256}}
 }
 func Load(path string) (Config, error) {
 	c := Defaults()
@@ -83,7 +93,7 @@ func Load(path string) (Config, error) {
 	if err = d.Decode(&extra); err != io.EOF {
 		return c, fmt.Errorf("config must contain one YAML document")
 	}
-	for _, p := range []*string{&c.Jump.PSKFile, &c.JumpServer.PSKFile} {
+	for _, p := range []*string{&c.Jump.PSKFile, &c.JumpServer.PSKFile, &c.IPSelection.Library, &c.IPSelection.ConfigFile} {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(filepath.Dir(path), *p)
 		}
@@ -130,7 +140,19 @@ func (c Config) Validate(mode string) error {
 	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	if c.IPSelection.MaxCandidates < 1 || c.IPSelection.MaxCandidates > 256 {
+		return fmt.Errorf("ip_selection.max_candidates must be 1..256")
+	}
+	if c.IPSelection.TimeoutSeconds < 1 || c.IPSelection.TimeoutSeconds > 3600 || c.IPSelection.ProbeTimeoutSeconds < 1 || c.IPSelection.ProbeTimeoutSeconds > c.IPSelection.TimeoutSeconds {
+		return fmt.Errorf("ip_selection timeouts must be 1..3600 seconds, with probe_timeout_seconds <= timeout_seconds")
+	}
 	if c.TUN.Enabled {
+		if runtime.GOOS == "darwin" && c.TUN.Name != "utun" {
+			n, err := strconv.ParseUint(strings.TrimPrefix(c.TUN.Name, "utun"), 10, 16)
+			if err != nil || !strings.HasPrefix(c.TUN.Name, "utun") || n > 65534 {
+				return fmt.Errorf("tun.name on macOS must be utun or utunN; omit name to use the platform default")
+			}
+		}
 		p, err := netip.ParsePrefix(c.TUN.Address)
 		if err != nil || !p.Addr().Is4() || p.Bits() > 30 {
 			return fmt.Errorf("tun.address must be an IPv4 prefix with at least 4 addresses")

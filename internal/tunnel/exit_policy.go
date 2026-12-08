@@ -1,6 +1,10 @@
 package tunnel
 
-import "github.com/urnetwork/connect"
+import (
+	"time"
+
+	"github.com/urnetwork/connect"
+)
 
 // singleExitSettings enables connect's Fixed IP (sticky-exit) policy. A fixed
 // profile is essential: setting only the window sizes leaves auto mode free to
@@ -21,8 +25,8 @@ func singleExitSettings() *connect.MultiClientSettings {
 	settings.StandingReserve = false
 	settings.LimitedWindowSizeFraction = 0
 	settings.MaxClientLifetime = 0
-	// Test the random draw on its own. Parallel evaluation would bias the
-	// winner back toward the same fastest provider on every machine.
+	// Admit only the graded winner. Parallel evaluation must not replace it
+	// with an ungraded faster provider.
 	settings.EvaluationPoolMultiple = 1
 	settings.WindowExpandBlockCount = 1
 	// "ipv4" accepts every provider (including dualstack) without reserving
@@ -36,4 +40,15 @@ func singleExitSettings() *connect.MultiClientSettings {
 	// The sticky policy retries the original provider after transport loss,
 	// and discovers a replacement when that provider is gone or fails health.
 	return settings
+}
+
+// These SDK guards otherwise abandon/rebuild discovery after 15/20/45s.
+// Allow a scan plus API, synchronous grading and setup cleanup headroom.
+func gradedExitSettings(scan time.Duration) *connect.MultiClientSettings {
+	s := singleExitSettings()
+	s.WindowExpandTimeout = scan + 90*time.Second
+	s.WindowGeneratorTimeout = s.WindowExpandTimeout
+	s.WindowOutcomeDeadline = s.WindowExpandTimeout + time.Minute
+	s.WindowOutcomeRebuildDeadline = s.WindowOutcomeDeadline
+	return s
 }

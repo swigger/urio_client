@@ -13,9 +13,15 @@ import (
 )
 
 // Upstream Info contains reliability events; its V levels are debug traces.
-type connectLogger struct{ secrets []string }
+type connectLogger struct {
+	secrets []string
+	probe   bool
+}
 
 func (l connectLogger) line(level slog.Level, s string) {
+	if l.probe {
+		level = slog.LevelDebug
+	}
 	if level == slog.LevelInfo && (strings.Contains(s, "event=probe_sweep ") || strings.Contains(s, "event=probe ") && strings.Contains(s, "result=pass ") || strings.Contains(s, "event=probe_sweep_result ") && strings.Contains(s, "failed=0 ")) {
 		level = slog.LevelDebug
 	}
