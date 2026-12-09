@@ -1,5 +1,13 @@
 # 验证记录
 
+## Windows 构建与客户端身份整理（2026-12-09）
+
+- Windows amd64 使用 Go 1.27.4、MinGW CGO 编译；从 `swigger/ip-sel-library` 构建 MSVC `ipsel.dll`，真实 C ABI smoke 和 Go 动态库测试通过。
+- 实网启动已验证账户登录及 Wintun/虚拟 DNS 初始化，尚未验证出口可用性、UDP 往返和手机热点共享。按用户要求暂停实网检查，启动实例和等待共享的辅助进程均已结束；未执行热点共享变更。
+- 启动诊断先后观察到 `Client limit exceeded` 和套餐并发客户端限制。经用户授权清理了 449 个历史 `urio-client` 记录；后续旧版重试留下的 6 个本次客户端记录尚未进一步处理。
+- 新增每次运行一个顶层设备、探测/传输共用子客户端注册的管理逻辑；清理使用独立上下文，失败的子客户端在退出时重试。启动注册错误直接报告，避免只表现为出口探测超时。
+- 回归测试覆盖并发探测共用父身份、取消后的清理、清理失败重试、退出顺序、重复关闭和账户限制错误。`go test ./...`、`go vet ./...`、`go test -race ./internal/tunnel -run '^TestSessionCredentials' -count=1` 和 Windows CGO 构建通过；修正版实际出口连接与 UDP 验证留待下次。
+
 验证日期：2026-11-22。
 
 - `go test ./...`、`go vet ./...` 通过。

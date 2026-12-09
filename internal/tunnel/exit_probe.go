@@ -16,12 +16,12 @@ import (
 
 // Discovery publishes provider IDs, not their egress IPs. Measure IPv4 through
 // an isolated user-space tunnel before grading; never grade an intermediary.
-func probeProvider(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), p *connect.FindProvidersProvider) (string, error) {
+func probeProvider(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), p *connect.FindProvidersProvider, credentials *sessionCredentials) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.IPSelection.ProbeTimeoutSeconds)*time.Second)
 	defer cancel()
 	client, err := newClient(ctx, c, token, locationID, dial, nil, func(base connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery {
 		return &pinnedDiscovery{base: base, provider: p}
-	}, true)
+	}, true, credentials)
 	if err != nil {
 		return "", err
 	}

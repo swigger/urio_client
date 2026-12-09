@@ -20,6 +20,7 @@ import (
 )
 
 type Client struct {
+	credentials        *sessionCredentials
 	stopGradingProxy   func()
 	selector           *ipsel.Selector
 	Stack              *connect.Tun
@@ -45,21 +46,34 @@ func New(ctx context.Context, c config.Config, token, locationID string, dial fu
 		stopProxy()
 		return nil, fmt.Errorf("IP selection: %w", err)
 	}
+	credentialTransport := &http.Transport{Proxy: nil, DialContext: dial, TLSHandshakeTimeout: 15 * time.Second}
+	credentials, err := newSessionCredentials(ctx, &platform.API{
+		URL: c.APIURL, Token: token,
+		HTTP: &http.Client{Timeout: 30 * time.Second, Transport: credentialTransport},
+	})
+	if err != nil {
+		credentialTransport.CloseIdleConnections()
+		selector.Close()
+		stopProxy()
+		return nil, err
+	}
 	var active atomic.Pointer[Client]
 	client, err := newClient(ctx, c, token, locationID, dial, native, func(base connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery {
 		return &rankedDiscovery{base: base, choose: selector.SelectBest, isActive: func() bool { c := active.Load(); return c != nil && c.hasExit() },
 			maxCandidates: c.IPSelection.MaxCandidates, timeout: time.Duration(c.IPSelection.TimeoutSeconds) * time.Second,
 			probe: func(ctx context.Context, token string, p *connect.FindProvidersProvider) (string, error) {
-				return probeProvider(ctx, c, token, locationID, dial, p)
+				return probeProvider(ctx, c, token, locationID, dial, p, credentials)
 			},
 		}
-	}, false)
+	}, false, credentials)
 	if err != nil {
+		credentials.Close()
 		selector.Close()
 		stopProxy()
 		return nil, err
 	}
 	client.selector = selector
+	client.credentials = credentials
 	client.stopGradingProxy = stopProxy
 	active.Store(client)
 	// Wait before accepting proxy traffic: dialing/DNS have shorter budgets.
@@ -74,7 +88,7 @@ func New(ctx context.Context, c config.Config, token, locationID string, dial fu
 
 // The wrapper also allows probes to be pinned to one already-filtered provider
 // without recursively invoking ranked discovery.
-func newClient(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), native *Native, wrap func(connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery, probing bool) (*Client, error) {
+func newClient(ctx context.Context, c config.Config, token, locationID string, dial func(context.Context, string, string) (net.Conn, error), native *Native, wrap func(connect.NetworkProviderDiscovery) connect.NetworkProviderDiscovery, probing bool, credentials *sessionCredentials) (*Client, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	log := connectLogger{probe: probing, secrets: []string{token, c.Account.Password, c.Jump.PSK}}
 	strategySettings := connect.DefaultClientStrategySettings()
@@ -105,10 +119,11 @@ func newClient(ctx context.Context, c config.Config, token, locationID string, d
 		spec = &connect.ProviderSpec{LocationId: &id}
 	}
 	gs := connect.DefaultApiMultiClientGeneratorSettings()
+	gs.ClientCredentials = credentials
 	gs.PlatformTransportMode = connect.TransportModeH1
 	discoveryTransport := &http.Transport{Proxy: nil, DialContext: dial, TLSHandshakeTimeout: 15 * time.Second}
 	gs.ProviderDiscovery = wrap(&strictDiscovery{api: &platform.API{URL: c.APIURL, HTTP: &http.Client{Transport: discoveryTransport, Timeout: 30 * time.Second}}, locationID: locationID})
-	g := connect.NewApiMultiClientGenerator(ctx, []*connect.ProviderSpec{spec}, strategy, nil, c.APIURL, token, c.ConnectURL, "urio-client", runtime.GOOS, "0.1.0", nil, func() *connect.ClientSettings { s := connect.DefaultClientSettings(); s.Log = log; return s }, gs)
+	g := connect.NewApiMultiClientGenerator(ctx, []*connect.ProviderSpec{spec}, strategy, nil, c.APIURL, token, c.ConnectURL, "urio-client", runtime.GOOS, "0.1.0", &credentials.parent, func() *connect.ClientSettings { s := connect.DefaultClientSettings(); s.Log = log; return s }, gs)
 	ms := gradedExitSettings(time.Duration(c.IPSelection.TimeoutSeconds) * time.Second)
 	ms.Log = log
 	no := false
@@ -229,6 +244,9 @@ func (c *Client) Close() {
 		c.strategy.Close()
 		c.discoveryTransport.CloseIdleConnections()
 		c.wg.Wait()
+		if c.credentials != nil {
+			c.credentials.Close()
+		}
 		if c.selector != nil {
 			c.selector.Close()
 		}
